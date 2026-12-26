@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: tomato-live-backend
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: APP_ENV
+        value: prod
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: REDIS_URL
+        value: memory://
+      - key: REDIS_FALLBACK_TO_MEMORY
+        value: "true"
+      - key: DATABASE_URL
+        value: sqlite+aiosqlite:///./tomato_live.db
+      - key: DISPATCH_WORKERS
+        value: "16"
