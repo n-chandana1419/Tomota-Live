@@ -1,0 +1,52 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: prod
+      JWT_SECRET: ${JWT_SECRET:-change-me-to-a-long-random-secret-in-prod}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-true}
+      DATABASE_URL: ${DATABASE_URL:-sqlite+aiosqlite:///./data/tomato_live.db}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_FALLBACK_TO_MEMORY: "false"
+      DISPATCH_WORKERS: "16"
+    volumes:
+      - api_data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Optional PostgreSQL profile: docker compose --profile postgres up --build
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato_dev_password
+      POSTGRES_DB: tomato
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  api_data:
+  pg_data:

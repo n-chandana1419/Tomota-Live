@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.env
+*.db
+*.db-shm
+*.db-wal
+.pytest_cache/
+.venv/
+venv/
+code (1)/
+*.zip
+code.py
+code ([0-9]*).py
+code.txt
+code ([0-9]*).txt
+Ai project.md
