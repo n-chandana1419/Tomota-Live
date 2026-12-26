@@ -1,9 +1,0 @@
-APP_ENV=prod
-JWT_SECRET=change-me-in-prod
-WEBHOOK_SECRET=whsec_aiopen_r2_test
-ENABLE_EVAL_HOOKS=true
-DATABASE_URL=sqlite+aiosqlite:///./tomato_live.db
-REDIS_URL=redis://localhost:6379/0
-OFFER_TTL_SECONDS=30
-RIDER_OFFLINE_SECONDS=60
-DISPATCH_RADIUS_KM=5.0
