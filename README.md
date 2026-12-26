@@ -70,7 +70,7 @@ flowchart LR
 | **Payment webhook** | 10 | Strict `X-Signature: t=<unix>,v1=<hex64>` HMAC-SHA256 verification using `hmac.compare_digest`, stale (`>300s`) and future (`>60s`) timestamp rejection, JSON & event type validation, amount mismatch protection (`422 AMOUNT_MISMATCH`), atomic `WebhookEvent` uniqueness rejecting replayed and concurrent duplicate webhooks with `409 REPLAYED_WEBHOOK`. |
 | **AI support** | 10 | Pulls live DB order, `order_events` timeline, rider online status, and ETA breakdown; classifies delay reason codes (`PAYMENT_PENDING`, `KITCHEN_DELAY`, `NO_RIDER_NEARBY`, `RIDER_TO_PICKUP`, `RIDER_OFFLINE`, `TRAFFIC_OR_ROUTE`, `ARRIVING_SOON`, `DELIVERED`, `CANCELLED`); optional Gemini/OpenAI integration with post-generation status verifier; prompt-injection defense; returns `facts_used`, `citations`, `grounded: true`. |
 | **Engineering** | 10 | Clean modular layout (`app/`, `tests/`, `scripts/`), 16/16 passing async `pytest` suite, `Dockerfile` with `HEALTHCHECK`, `docker-compose.yml` (Redis 7 + optional PostgreSQL 16 profile), `/healthz`, `/readyz`, Prometheus `/metrics`, `.env.example`, docs. |
-| **Bonus (live)** | +30 | Interactive Live Operations & Dispatch Dashboard at `/` (zero-CDN HTML5 Canvas Hyderabad geo map, live SSE event feed, full role workflow runner, Webhook Security Lab, Grounded AI Support chat), WebSocket tracking & rider offer push, offer reject + instant re-dispatch, smart rider scoring, Prometheus `/metrics`. |
+| **Bonus (live)** | +30 | **2-order route batching** (`GET /api/dispatch/batch-candidates/{id}`, `GET /api/riders/{id}/route`, pickup proximity + cosine direction similarity + detour scoring), **surge-aware assignment** (`GET /api/dispatch/surge`, dynamic `1.0x–2.5x` demand/supply multiplier boosting batching & radius during peak load), **sliding-window rate limiting** (`429 RATE_LIMITED`, `Retry-After`, `X-RateLimit-*` headers per route group), interactive Zero-CDN Live Ops Dashboard at `/`, WebSocket tracking & rider offer push, Prometheus `/metrics`. |
 
 ## Verified Results
 
@@ -157,6 +157,8 @@ python scripts/simulate.py --base-url http://127.0.0.1:8000 --riders 100 --order
 |---|---|---|
 | System | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /api/dispatch/metrics` | Health, readiness, Prometheus & dispatch metrics |
 | Auth | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` | Role-based JWT authentication |
+| System | `GET /api/dispatch/surge`, `GET /api/dispatch/batch-candidates/{id}` | Live zone surge multiplier & compatible 2-order batching candidates |
+| Riders | `GET /api/riders/{id}/route` | Optimized multi-stop pickup→dropoff route for 1 or 2 batched orders |
 | Orders | `POST /api/orders` | Idempotent order creation (`Idempotency-Key` required) |
 | Orders | `GET /api/orders`, `GET /api/orders/{id}`, `GET /api/orders/{id}/events` | Role-scoped orders, live ETA, and audit log |
 | Orders | `POST /api/orders/{id}/status`, `POST /api/orders/{id}/dispatch` | Atomic guarded state transitions & manual re-dispatch |

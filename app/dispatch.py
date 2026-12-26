@@ -12,7 +12,8 @@ from typing import Any
 from sqlalchemy import select
 from app.config import settings
 from app.db import Actor, Order, OrderEvent, SessionLocal, write_lock
-from app.store import get_store
+from app.pricing import compute_surge_snapshot, evaluate_batch_compatibility
+from app.store import get_store, haversine_km
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class DispatchMetrics:
     rollbacks: int = 0
     requeues: int = 0
     orders_exhausted: int = 0
+    batched_assignments: int = 0
     assign_latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=1000))
 
     def snapshot(self) -> dict[str, Any]:
@@ -71,6 +73,7 @@ class DispatchMetrics:
             "offers_rejected": self.offers_rejected,
             "offers_expired": self.offers_expired,
             "assignments_completed": self.assignments_completed,
+            "batched_assignments": self.batched_assignments,
             "double_assignments_prevented": self.double_assignments_prevented,
             "capacity_rejections": self.capacity_rejections,
             "db_conflicts": self.db_conflicts,
@@ -89,6 +92,7 @@ class DispatchMetrics:
         self.offers_rejected = 0
         self.offers_expired = 0
         self.assignments_completed = 0
+        self.batched_assignments = 0
         self.double_assignments_prevented = 0
         self.capacity_rejections = 0
         self.db_conflicts = 0
@@ -193,27 +197,80 @@ class DispatchEngine:
                 self.in_flight.discard(order_id)
                 return
             pickup_lat, pickup_lng = order.pickup_lat, order.pickup_lng
+            dropoff_lat, dropoff_lng = order.dropoff_lat, order.dropoff_lng
             attempts = order.dispatch_attempts
+            # Snapshot active orders in zone for surge & route batching
+            active_rows = (
+                await db.execute(
+                    select(Order).where(Order.status.in_(("ACCEPTED", "READY", "PICKED_UP")))
+                )
+            ).scalars().all()
 
         capacities = await self._get_rider_capacities()
-        candidates = await store.nearest_riders(
+        # Demand = unassigned READY/ACCEPTED orders in this pickup zone
+        zone_demand = sum(
+            1
+            for o in active_rows
+            if o.rider_id is None
+            and haversine_km(pickup_lat, pickup_lng, o.pickup_lat, o.pickup_lng) <= settings.dispatch_radius_km
+        )
+        raw_supply = await store.nearest_riders(
             pickup_lat,
             pickup_lng,
             settings.dispatch_radius_km,
-            count=15,
+            count=200,
             capacities=capacities if capacities else None,
         )
+        surge = compute_surge_snapshot(zone_demand, len(raw_supply))
+        search_radius = surge["dispatch_radius_km"] * (3.0 if attempts >= 2 else 1.0)
+        candidates = (
+            raw_supply[:15]
+            if (raw_supply and attempts < 2)
+            else await store.nearest_riders(
+                pickup_lat,
+                pickup_lng,
+                search_radius,
+                count=20,
+                capacities=capacities if capacities else None,
+            )
+        )
 
-        if not candidates:
-            # Expand radius slightly if nothing found on first retry
-            if attempts >= 2:
-                candidates = await store.nearest_riders(
-                    pickup_lat,
-                    pickup_lng,
-                    settings.dispatch_radius_km * 3.0,
-                    count=15,
-                    capacities=capacities if capacities else None,
-                )
+        # Bonus: Route-batching boost (pair 2 same-corridor orders onto 1 rider route!)
+        if candidates and settings.batching_enabled:
+            new_order_dict = {
+                "id": order_id,
+                "pickup_lat": pickup_lat,
+                "pickup_lng": pickup_lng,
+                "dropoff_lat": dropoff_lat,
+                "dropoff_lng": dropoff_lng,
+            }
+            active_by_rider: dict[str, list[Order]] = {}
+            for ao in active_rows:
+                if ao.rider_id:
+                    active_by_rider.setdefault(ao.rider_id, []).append(ao)
+            batch_weight = 1.5 if surge["batching_preferred"] else 0.9
+            for cand in candidates:
+                rid = cand["rider_id"]
+                carried = active_by_rider.get(rid, [])
+                if len(carried) == 1 and capacities.get(rid, 2) >= 2:
+                    existing = carried[0]
+                    compat = evaluate_batch_compatibility(
+                        {
+                            "id": existing.id,
+                            "pickup_lat": existing.pickup_lat,
+                            "pickup_lng": existing.pickup_lng,
+                            "dropoff_lat": existing.dropoff_lat,
+                            "dropoff_lng": existing.dropoff_lng,
+                        },
+                        new_order_dict,
+                    )
+                    if compat["compatible"]:
+                        cand["batched"] = True
+                        cand["batch_with_order_id"] = existing.id
+                        cand["detour_km"] = compat["detour_km"]
+                        cand["route_similarity"] = compat["route_similarity"]
+                        cand["score"] = round(cand["score"] - batch_weight * compat["score_bonus"], 4)
+            candidates.sort(key=lambda x: (x["score"], x["distance_km"]))
 
         if not candidates:
             async with write_lock():

@@ -21,6 +21,8 @@ from app.config import settings
 from app.db import Actor, IdempotencyRecord, Order, OrderEvent, SessionLocal, WebhookEvent, init_db, write_lock
 from app.dispatch import dispatch_engine, record_order_event
 from app.eta import compute_eta
+from app.pricing import build_optimized_route, compute_surge_snapshot, evaluate_batch_compatibility
+from app.rate_limit import client_rate_limit_key, is_rate_limit_exempt, rate_limit_response, rate_limiter
 from app.models import (
     CreateOrderReq,
     EvalActorsReq,
@@ -186,10 +188,25 @@ app.add_middleware(
 async def request_context_middleware(request: Request, call_next):
     request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex[:16]
     request.state.request_id = request_id
+    rl_headers: dict[str, str] = {}
+
+    # Bonus: Sliding-window rate limiting on API routes
+    if settings.rate_limit_enabled and not is_rate_limit_exempt(request.url.path):
+        allowed, rl_info = rate_limiter.check(client_rate_limit_key(request), request.url.path)
+        if not allowed:
+            return rate_limit_response(rl_info, request_id)
+        rl_headers = {
+            "X-RateLimit-Limit": str(rl_info["limit"]),
+            "X-RateLimit-Remaining": str(rl_info["remaining"]),
+            "X-RateLimit-Reset": str(rl_info["reset_seconds"]),
+        }
+
     start = time.perf_counter()
     response = await call_next(request)
     response.headers["X-Request-Id"] = request_id
     response.headers["X-Response-Time-Ms"] = f"{(time.perf_counter() - start) * 1000:.2f}"
+    for k, v in rl_headers.items():
+        response.headers[k] = v
     return response
 
 
@@ -315,6 +332,8 @@ async def get_dispatch_metrics():
         "queue_depth": dispatch_engine.queue.qsize(),
         "in_flight": len(dispatch_engine.in_flight),
         "store": store_stats,
+        "surge": compute_surge_snapshot(unassigned_ready, store_stats.get("riders_online", 0)),
+        "rate_limit": rate_limiter.stats(),
         "orders": {
             "total": total_orders,
             "by_status": by_status,
@@ -323,6 +342,74 @@ async def get_dispatch_metrics():
             "riders_over_capacity": over_capacity,
         },
     }
+
+
+@app.get("/api/dispatch/surge", tags=["System"])
+async def get_zone_surge(
+    lat: float = Query(default=17.4486, ge=-90.0, le=90.0),
+    lng: float = Query(default=78.3908, ge=-180.0, le=180.0),
+):
+    """Returns real-time demand/supply surge multiplier & batching recommendation for a zone."""
+    from app.store import haversine_km
+    store = get_store()
+    async with SessionLocal() as db:
+        rows = (await db.execute(select(Order).where(Order.status.in_(("ACCEPTED", "READY")), Order.rider_id.is_(None)))).scalars().all()
+        rider_rows = (await db.execute(select(Actor.id, Actor.capacity).where(Actor.role == "rider"))).all()
+        caps = {rid: cap for rid, cap in rider_rows}
+    demand = sum(1 for o in rows if haversine_km(lat, lng, o.pickup_lat, o.pickup_lng) <= settings.dispatch_radius_km)
+    supply = len(await store.nearest_riders(lat, lng, settings.dispatch_radius_km, count=300, capacities=caps if caps else None))
+    snap = compute_surge_snapshot(demand, supply)
+    return {"zone": {"lat": lat, "lng": lng, "radius_km": settings.dispatch_radius_km}, **snap}
+
+
+@app.get("/api/dispatch/batch-candidates/{order_id}", tags=["System"])
+async def get_batch_candidates(order_id: str, user: dict[str, Any] = Depends(require_roles("admin", "restaurant"))):
+    """Lists active riders carrying 1 order whose route is compatible for batching this order."""
+    async with SessionLocal() as db:
+        target = await db.get(Order, order_id)
+        if not target:
+            raise api_error(404, "NOT_FOUND", "Order not found")
+        active = (
+            await db.execute(
+                select(Order).where(
+                    Order.id != order_id,
+                    Order.rider_id.is_not(None),
+                    Order.status.in_(("READY", "PICKED_UP")),
+                )
+            )
+        ).scalars().all()
+        rider_rows = (await db.execute(select(Actor.id, Actor.capacity).where(Actor.role == "rider"))).all()
+        caps = {rid: cap for rid, cap in rider_rows}
+
+    by_rider: dict[str, list[Order]] = {}
+    for o in active:
+        by_rider.setdefault(o.rider_id, []).append(o)
+
+    target_d = {
+        "id": target.id,
+        "pickup_lat": target.pickup_lat,
+        "pickup_lng": target.pickup_lng,
+        "dropoff_lat": target.dropoff_lat,
+        "dropoff_lng": target.dropoff_lng,
+    }
+    candidates = []
+    for rid, orders in by_rider.items():
+        if len(orders) != 1 or caps.get(rid, 2) < 2:
+            continue
+        existing = orders[0]
+        compat = evaluate_batch_compatibility(
+            {
+                "id": existing.id,
+                "pickup_lat": existing.pickup_lat,
+                "pickup_lng": existing.pickup_lng,
+                "dropoff_lat": existing.dropoff_lat,
+                "dropoff_lng": existing.dropoff_lng,
+            },
+            target_d,
+        )
+        candidates.append({"rider_id": rid, "existing_order_id": existing.id, **compat})
+    candidates.sort(key=lambda x: (not x["compatible"], -x["score_bonus"], x["detour_km"]))
+    return {"order_id": order_id, "batching_enabled": settings.batching_enabled, "candidates": candidates}
 
 
 @app.get("/metrics", response_class=PlainTextResponse, tags=["System"])
@@ -360,6 +447,12 @@ async def prometheus_metrics():
         "# HELP tomato_dispatch_assign_latency_avg_ms Average assignment latency in ms",
         "# TYPE tomato_dispatch_assign_latency_avg_ms gauge",
         f"tomato_dispatch_assign_latency_avg_ms {snap['assign_latency_avg_ms']}",
+        "# HELP tomato_dispatch_batched_assignments Orders batched onto an existing rider route",
+        "# TYPE tomato_dispatch_batched_assignments counter",
+        f"tomato_dispatch_batched_assignments {snap['batched_assignments']}",
+        "# HELP tomato_rate_limit_blocked_total Requests rejected with HTTP 429",
+        "# TYPE tomato_rate_limit_blocked_total counter",
+        f"tomato_rate_limit_blocked_total {rate_limiter.total_blocked}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -491,6 +584,7 @@ async def eval_reset():
     await get_store().reset()
     dispatch_engine.reset_metrics()
     dispatch_engine.invalidate_capacity_cache()
+    rate_limiter.reset()
     return {"status": "reset"}
 
 
@@ -975,6 +1069,11 @@ async def accept_offer(
     dispatch_engine.metrics.assign_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
     dispatch_engine.wake_order(order_id)
 
+    active_orders = await store.get_rider_active_orders(rider_id)
+    is_batched = len(active_orders) >= 2
+    if is_batched:
+        dispatch_engine.metrics.batched_assignments += 1
+
     loc = await store.get_rider_location(rider_id)
     eta = compute_eta(updated, loc) if updated else None
     await store.publish(
@@ -984,6 +1083,7 @@ async def accept_offer(
                 "type": "assigned",
                 "order_id": order_id,
                 "rider_id": rider_id,
+                "batched": is_batched,
                 "status": updated.status if updated else "READY",
                 "location": loc,
                 "eta_seconds": eta.get("eta_seconds") if eta else None,
@@ -996,9 +1096,41 @@ async def accept_offer(
         "order_id": order_id,
         "rider_id": rider_id,
         "status": "ASSIGNED",
+        "batched": is_batched,
+        "active_order_count": len(active_orders),
         "eta_seconds": eta.get("eta_seconds") if eta else None,
         "eta": eta,
     }
+
+
+@app.get("/api/riders/{rider_id}/route", tags=["Riders"])
+async def get_rider_route(rider_id: str, user: dict[str, Any] = Depends(require_roles("rider", "admin"))):
+    """Returns optimized multi-stop pickup -> dropoff route for 1 or 2 batched orders."""
+    _check_rider_access(rider_id, user)
+    store = get_store()
+    loc = await store.get_rider_location(rider_id)
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(Order).where(
+                    Order.rider_id == rider_id,
+                    Order.status.in_(("READY", "PICKED_UP")),
+                )
+            )
+        ).scalars().all()
+    order_dicts = [
+        {
+            "id": o.id,
+            "status": o.status,
+            "pickup_lat": o.pickup_lat,
+            "pickup_lng": o.pickup_lng,
+            "dropoff_lat": o.dropoff_lat,
+            "dropoff_lng": o.dropoff_lng,
+        }
+        for o in rows
+    ]
+    route = build_optimized_route(loc, order_dicts)
+    return {"rider_id": rider_id, **route}
 
 
 @app.post("/api/riders/{rider_id}/offers/{offer_id}/reject", tags=["Riders"])

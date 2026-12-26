@@ -35,6 +35,23 @@ class Settings(BaseSettings):
     pickup_handover_seconds: int = 90
     dropoff_handover_seconds: int = 60
 
+    # Bonus: Route batching (pair 2 compatible orders on 1 route to 1 rider)
+    batching_enabled: bool = True
+    batch_pickup_radius_km: float = 2.0
+    batch_max_detour_km: float = 2.5
+    batch_min_direction_similarity: float = 0.25
+
+    # Bonus: Surge-aware assignment
+    surge_max_multiplier: float = 2.5
+    surge_batch_boost_threshold: float = 1.25
+
+    # Bonus: Sliding-window rate limiting
+    rate_limit_enabled: bool = True
+    rate_limit_default_per_min: int = 1200
+    rate_limit_auth_per_min: int = 60
+    rate_limit_support_per_min: int = 60
+    rate_limit_webhook_per_min: int = 1200
+
     cors_origins: str = "*"
 
     # Optional LLM providers for AI support (pure HTTP, no extra SDK required)

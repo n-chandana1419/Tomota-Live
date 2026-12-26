@@ -155,6 +155,9 @@
   <div class="header-actions">
     <span class="pill"><span class="dot" id="health-dot"></span><span id="health-label">Connecting…</span></span>
     <span class="pill" id="store-pill">Store: —</span>
+    <span class="pill" id="surge-pill">Surge: 1.0x NORMAL</span>
+    <span class="pill" id="batch-pill">Batched: 0</span>
+    <span class="pill" id="rl-pill">RL Blocked: 0</span>
     <a class="btn" href="/docs" target="_blank">OpenAPI /docs</a>
     <a class="btn" href="/metrics" target="_blank">/metrics</a>
   </div>
@@ -799,6 +802,13 @@ async function refreshAll() {
     $("k-overcap").textContent = o.riders_over_capacity;
     $("k-overcap").className = "val " + (o.riders_over_capacity === 0 ? "ok" : "accent");
     $("k-rollbacks").textContent = `Rollbacks: ${d.rollbacks}`;
+    if (m.data.surge) {
+      $("surge-pill").textContent = `Surge: ${m.data.surge.surge_multiplier}x ${m.data.surge.surge_level}`;
+    }
+    $("batch-pill").textContent = `Batched: ${d.batched_assignments || 0}`;
+    if (m.data.rate_limit) {
+      $("rl-pill").textContent = `RL Blocked: ${m.data.rate_limit.total_blocked || 0}`;
+    }
   }
   if (state.actors) {
     const tok = state.actors.admin.token;
